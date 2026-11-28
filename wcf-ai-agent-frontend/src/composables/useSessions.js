@@ -53,6 +53,9 @@ export function useSessions(appKey, buildWelcome) {
   /** 重置为仅含欢迎语的初始消息（欢迎语只在本地展示，不入库） */
   function resetMessages() {
     messages.value = []
+    // 关键：消息数组被整体替换后，同步游标必须归零，否则会沿用上一个会话的游标，
+    // 导致新会话的首条用户消息（以及紧随其后的第一步结果）被直接跳过、永远不入库
+    lastSyncedIndex = 0
     const welcome = buildWelcome()
     if (welcome) {
       messages.value.push({ role: 'ai', content: welcome, time: createTime(), welcome: true })
