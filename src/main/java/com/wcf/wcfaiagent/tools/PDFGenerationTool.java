@@ -1,13 +1,23 @@
 package com.wcf.wcfaiagent.tools;
 
 import cn.hutool.core.io.FileUtil;
+import cn.hutool.core.util.StrUtil;
+import cn.hutool.http.HttpResponse;
+import cn.hutool.http.HttpUtil;
+import com.itextpdf.io.image.ImageDataFactory;
+import com.itextpdf.kernel.colors.ColorConstants;
 import com.itextpdf.kernel.font.PdfFont;
 import com.itextpdf.kernel.font.PdfFontFactory;
 import com.itextpdf.kernel.pdf.PdfDocument;
 import com.itextpdf.kernel.pdf.PdfWriter;
+import com.itextpdf.kernel.pdf.action.PdfAction;
 import com.itextpdf.layout.Document;
+import com.itextpdf.layout.element.Image;
+import com.itextpdf.layout.element.Link;
 import com.itextpdf.layout.element.Paragraph;
 import com.itextpdf.layout.element.Text;
+import com.itextpdf.layout.properties.HorizontalAlignment;
+import com.itextpdf.layout.properties.TextAlignment;
 import com.wcf.wcfaiagent.constant.FileConstant;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.tool.annotation.Tool;
@@ -30,6 +40,17 @@ public class PDFGenerationTool {
     // **加粗** 语法
     private static final Pattern BOLD_PATTERN = Pattern.compile("\\*\\*(.+?)\\*\\*");
 
+    // Markdown 图片语法：![alt](url "可选 title")，只处理 http/https 图片
+    private static final Pattern IMAGE_PATTERN = Pattern.compile(
+            "!\\[([^\\]]*)\\]\\(\\s*(https?://[^\\s)]+)(?:\\s+\"[^\"]*\")?\\s*\\)");
+
+    // 单张图片最大 10MB，避免下载超大图片导致内存占用过高或耗时过长
+    private static final int MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+
+    // 部分图片站点会校验 UA，使用浏览器 UA 提高下载成功率
+    private static final String USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            + "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36";
+
     // Windows 系统常见中文字体（按优先级排列；ttc 字体集合默认取第 0 个字体）
     private static final String[] FONT_CANDIDATES = {
             "C:/Windows/Fonts/msyh.ttc,0",    // 微软雅黑（常规）
@@ -46,7 +67,8 @@ public class PDFGenerationTool {
 
     @Tool(description = "Generate a PDF file with given content. "
             + "The content supports simple Markdown syntax: lines starting with '#'/'##'/'###' are rendered as headings, "
-            + "text wrapped in **...** is rendered bold. "
+            + "text wrapped in **...** is rendered bold, and images written as ![alt](http-url) are downloaded and embedded "
+            + "into the PDF. "
             + "Write the content in the same language as the user (usually Simplified Chinese).", returnDirect = false)
     public String generatePDF(
             @ToolParam(description = "Name of the file to save the generated PDF") String fileName,
@@ -68,11 +90,12 @@ public class PDFGenerationTool {
                     boldFont = font;
                 }
                 document.setFont(font);
-                // 渲染内容（支持简单 Markdown）
+                // 渲染内容（支持简单 Markdown，包括网络图片）
                 renderContent(document, font, boldFont, content);
             }
             return "PDF generated successfully to: " + filePath;
-        } catch (IOException e) {
+        } catch (Exception e) {
+            log.error("生成 PDF 失败: {}", filePath, e);
             return "Error generating PDF: " + e.getMessage();
         }
     }
@@ -106,11 +129,12 @@ public class PDFGenerationTool {
     }
 
     /**
-     * 渲染内容：支持简单 Markdown —— # 标题、**加粗**、- 列表项。
-     * 避免模型的 Markdown 标记（###、**）原样出现在 PDF 里。
+     * 渲染内容：支持简单 Markdown —— # 标题、**加粗**、- 列表项、![alt](url) 网络图片。
+     * 避免模型的 Markdown 标记原样出现在 PDF 里。
      */
     private void renderContent(Document document, PdfFont font, PdfFont boldFont, String content) {
-        String[] lines = content.split("\\r?\\n");
+        String normalized = mergeWrappedImages(content);
+        String[] lines = normalized.split("\\r?\\n");
         for (String rawLine : lines) {
             String line = rawLine.trim();
             if (line.isEmpty()) {
@@ -125,16 +149,125 @@ public class PDFGenerationTool {
                         .setMarginTop(12));
                 continue;
             }
-            // 列表项 / 普通段落
+            // 列表项 / 普通段落（可能包含图片）
+            String text = line.startsWith("-") ? "• " + line.substring(1).trim() : line;
+            renderLineWithImages(document, font, boldFont, text);
+        }
+    }
+
+    /**
+     * 渲染一行内容：文字按 **加粗** 解析；遇到 ![alt](url) 时先输出前面的文字，
+     * 再把图片作为独立块插入，最后输出图片后面的文字。
+     */
+    private void renderLineWithImages(Document document, PdfFont font, PdfFont boldFont, String text) {
+        Matcher matcher = IMAGE_PATTERN.matcher(text);
+        if (!matcher.find()) {
             Paragraph paragraph = new Paragraph();
-            String text = line;
-            if (line.startsWith("-")) {
-                paragraph.add("• ");
-                text = line.substring(1).trim();
-            }
             appendWithBold(paragraph, font, boldFont, text);
             document.add(paragraph);
+            return;
         }
+        Paragraph paragraph = new Paragraph();
+        int last = 0;
+        do {
+            String before = text.substring(last, matcher.start());
+            if (StrUtil.isNotBlank(before)) {
+                appendWithBold(paragraph, font, boldFont, before);
+                document.add(paragraph);
+                paragraph = new Paragraph();
+            }
+            addImage(document, matcher.group(1).trim(), matcher.group(2).trim());
+            last = matcher.end();
+        } while (matcher.find());
+        String after = text.substring(last);
+        if (StrUtil.isNotBlank(after)) {
+            appendWithBold(paragraph, font, boldFont, after);
+            document.add(paragraph);
+        }
+    }
+
+    /**
+     * 下载并插入一张网络图片；失败时降级为可点击的图片说明链接，保证 PDF 仍能正常生成。
+     */
+    private void addImage(Document document, String alt, String url) {
+        byte[] bytes = downloadImage(url);
+        if (bytes == null) {
+            addImageFallback(document, alt, url);
+            return;
+        }
+        try {
+            Image image = new Image(ImageDataFactory.create(bytes));
+            // 按页面宽度自适应，同时限制最大高度，避免竖图占满整页
+            image.setAutoScale(true);
+            image.setMaxHeight(360);
+            image.setHorizontalAlignment(HorizontalAlignment.CENTER);
+            image.setMarginTop(6);
+            image.setMarginBottom(4);
+            document.add(image);
+            // 图片下方显示 alt 文案作为图注
+            if (StrUtil.isNotBlank(alt)) {
+                document.add(new Paragraph(alt)
+                        .setFontSize(9)
+                        .setFontColor(ColorConstants.GRAY)
+                        .setTextAlignment(TextAlignment.CENTER)
+                        .setMarginTop(2)
+                        .setMarginBottom(8));
+            }
+        } catch (Exception e) {
+            log.warn("渲染图片失败: {} ({})", url, e.getMessage());
+            addImageFallback(document, alt, url);
+        }
+    }
+
+    /**
+     * 图片无法下载或解析时的降级展示：显示 alt 文案，并链接到原图地址。
+     */
+    private void addImageFallback(Document document, String alt, String url) {
+        String label = StrUtil.isBlank(alt) ? url : alt;
+        Paragraph paragraph = new Paragraph()
+                .add(new Text("图片加载失败：").setFontColor(ColorConstants.GRAY))
+                .add(new Link(label, PdfAction.createURI(url)))
+                .setMarginTop(4)
+                .setMarginBottom(8);
+        document.add(paragraph);
+    }
+
+    /**
+     * 下载图片字节；失败返回 null（调用方降级为文字链接）。
+     */
+    private byte[] downloadImage(String url) {
+        try (HttpResponse response = HttpUtil.createGet(url)
+                .timeout(10_000)
+                .header("User-Agent", USER_AGENT)
+                .header("Accept", "image/png,image/jpeg,image/*;q=0.8")
+                .header("Accept-Encoding", "identity")
+                .execute()) {
+            if (!response.isOk()) {
+                log.warn("下载图片失败，HTTP {}: {}", response.getStatus(), url);
+                return null;
+            }
+            byte[] bytes = response.bodyBytes();
+            if (bytes == null || bytes.length == 0) {
+                log.warn("图片内容为空: {}", url);
+                return null;
+            }
+            if (bytes.length > MAX_IMAGE_BYTES) {
+                log.warn("图片过大，跳过: {} ({} bytes)", url, bytes.length);
+                return null;
+            }
+            return bytes;
+        } catch (Exception e) {
+            log.warn("下载图片失败: {} ({})", url, e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * 模型有时会把 Markdown 图片拆成两行（![alt 与 ](url) 分行），
+     * 这里先合并回一行，避免图片语法识别失败。
+     */
+    private String mergeWrappedImages(String content) {
+        return content.replaceAll("(?s)(!\\[[^\\]]*?)\\s*\\]\\s*\\(", "$1](");
     }
 
     /** 按 **加粗** 语法拆分文本，生成粗体/常规混排的段落 */

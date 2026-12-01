@@ -129,7 +129,7 @@ Vue 3 + Vite 前端，包含主页、AI 恋爱大师、AI 超级智能体三个�
 
 ### wcf-image-search-mcp-server
 
-基于 Spring AI MCP Server（SSE 传输）的图片搜索服务，可直接对接本项目或其他支持 MCP 的客户端，作为智能体的工具扩展。启动后默认监听 `8127` 端口，在后端 `application.yml` 中 uncomment MCP Client 相关配置即可接入。
+基于 Spring AI MCP Server（SSE 传输）的图片搜索服务，可直接对接本项目或其他支持 MCP 的客户端，作为智能体的工具扩展。启动后默认监听 `8127` 端口，在后端 `application.yml` 中 uncomment MCP Client 相关配置即可接入。图片搜索基于 SearchAPI 的 `google_images` 引擎，复用网页搜索同一个 Key，可通过 `SEARCH_API_KEY` 环境变量或模块内的 `search-api.api-key` 配置。
 
 ## 参考文档
 

@@ -398,12 +398,12 @@ function parseBlocks(content) {
 }
 
 /**
- * Spring AI 会把所有工具返回值统一 JSON 编码（DefaultToolCallResultConverter → JsonParser.toJson），
+ * Spring AI 会把普通工具的返回值统一 JSON 编码（DefaultToolCallResultConverter → JsonParser.toJson），
  * 因此前端拿到的 payload 是形如 "..." 的 JSON 字符串字面量：内部引号、换行均被转义。
  * 这里先解码还原为真实内容；不是 JSON 字面量时原样返回。
  */
-function decodeToolPayload(payload) {
-  const text = (payload || '').trim()
+function decodeJsonStringLiteral(raw) {
+  const text = (raw || '').trim()
   if (!text.startsWith('"')) {
     return text
   }
@@ -426,7 +426,166 @@ function decodeToolPayload(payload) {
   }
 }
 
-/** 按工具名分发解析：searchWeb -> 搜索结果卡片；scrapeWebPage -> 网页卡片；其余 -> 纯文本 */
+/** 尝试把文本解析成 JSON 对象/数组；不是合法 JSON 时返回 null */
+function tryParseJson(text) {
+  const value = (text || '').trim()
+  if (!value.startsWith('{') && !value.startsWith('[')) {
+    return null
+  }
+  try {
+    return JSON.parse(value)
+  } catch (error) {
+    return null
+  }
+}
+
+/**
+ * MCP 工具的返回值是 CallToolResult.content 的 JSON 数组，形如：
+ *   [{"type":"text","text":"{\"status\":\"1\",...}"}]
+ * 这里提取其中的全部文本内容并拼接；不是该结构时返回 null（交给普通工具逻辑处理）。
+ */
+function extractMcpText(payload) {
+  const arr = tryParseJson(payload)
+  if (!Array.isArray(arr) || !arr.length) {
+    return null
+  }
+  const texts = []
+  for (const item of arr) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return null
+    }
+    if (typeof item.text === 'string') {
+      texts.push(item.text)
+      continue
+    }
+    // 图片、资源等非文本内容忽略，不影响其余文本
+    if (item.type && item.type !== 'text') {
+      continue
+    }
+    return null
+  }
+  return texts.join('\n')
+}
+
+/** 文本本身是 JSON 时格式化输出（缩进），避免展示一大坨转义的 JSON 字符串 */
+function prettyPrintJson(text) {
+  const value = (text || '').trim()
+  const parsed = tryParseJson(value)
+  return parsed ? JSON.stringify(parsed, null, 2) : text
+}
+
+/**
+ * 统一解码工具返回值：
+ * 1. 普通工具：解码 Spring AI 生成的 JSON 字符串字面量；
+ * 2. MCP 工具：从 [{type:'text', text:'...'}] 中取出真正的文本内容；
+ * 3. 文本内容是 JSON（如高德接口返回）时缩进格式化，便于阅读。
+ */
+function decodeToolPayload(payload) {
+  let text = decodeJsonStringLiteral(payload)
+  const mcpText = extractMcpText(text)
+  if (mcpText !== null) {
+    // MCP 文本内容偶尔会被再次 JSON 编码（形如 "..."），这里一并解码
+    text = decodeJsonStringLiteral(mcpText)
+  }
+  return prettyPrintJson(text)
+}
+
+/** 解析高德周边搜索（poiSearchAround / poiSearchByText 等）结果中的 POI 列表 */
+function parseAmapPois(payload) {
+  const obj = tryParseJson(payload)
+  if (!obj || !Array.isArray(obj.pois)) {
+    return null
+  }
+  const items = obj.pois
+    .map((poi) => ({
+      name: typeof poi.name === 'string' ? poi.name : '',
+      address: typeof poi.address === 'string' ? poi.address : '',
+      distance: poi.distance ? `${poi.distance} 米` : '',
+      type: typeof poi.type === 'string' ? poi.type : '',
+    }))
+    .filter((poi) => poi.name)
+  if (!items.length) {
+    const status = typeof obj.status === 'string' ? obj.status : ''
+    const info = typeof obj.info === 'string' ? obj.info : ''
+    return {
+      empty: true,
+      failed: status !== '' && status !== '1',
+      info: info && info !== 'OK' ? info : '',
+    }
+  }
+  return { items }
+}
+
+/** 解析高德地理编码结果（geocode / reverseGeocode）中的地址与坐标 */
+function parseAmapGeocodes(payload) {
+  const obj = tryParseJson(payload)
+  if (!obj) {
+    return null
+  }
+  // geocode 返回 geocodes，reverseGeocode 返回 regeocodes，字段结构一致
+  const list = Array.isArray(obj.geocodes)
+    ? obj.geocodes
+    : (Array.isArray(obj.regeocodes) ? obj.regeocodes : null)
+  if (!list) {
+    return null
+  }
+  const items = list
+    .map((geo) => ({
+      address: typeof geo.formatted_address === 'string' ? geo.formatted_address : '',
+      location: typeof geo.location === 'string' ? geo.location : '',
+      level: typeof geo.level === 'string' ? geo.level : '',
+    }))
+    .filter((geo) => geo.address || geo.location)
+  if (!items.length) {
+    const status = typeof obj.status === 'string' ? obj.status : ''
+    const info = typeof obj.info === 'string' ? obj.info : ''
+    return {
+      empty: true,
+      failed: status !== '' && status !== '1',
+      info: info && info !== 'OK' ? info : '',
+    }
+  }
+  return { items }
+}
+
+/** 解析图片搜索结果（image search MCP）：[{ title, imageUrl, thumbnailUrl, sourceUrl }] */
+function parseImageResults(payload) {
+  const arr = tryParseJson(payload)
+  if (!Array.isArray(arr) || !arr.length) {
+    return null
+  }
+  const isHttpUrl = (value) => typeof value === 'string' && /^https?:\/\//i.test(value)
+  const items = arr
+    .map((item) => {
+      if (!item || typeof item !== 'object' || !isHttpUrl(item.imageUrl)) {
+        return null
+      }
+      return {
+        title: typeof item.title === 'string' ? item.title : '',
+        imageUrl: item.imageUrl,
+        thumbnailUrl: isHttpUrl(item.thumbnailUrl) ? item.thumbnailUrl : item.imageUrl,
+        sourceUrl: isHttpUrl(item.sourceUrl) ? item.sourceUrl : '',
+      }
+    })
+    .filter(Boolean)
+  return items.length ? items : null
+}
+
+/** 缩略图加载失败时回退到原图，仍失败则隐藏图片，避免出现破图图标 */
+function handleThumbError(event, fallbackUrl) {
+  const img = event.target
+  if (!img) {
+    return
+  }
+  if (!img.dataset.fallback && fallbackUrl) {
+    img.dataset.fallback = '1'
+    img.src = fallbackUrl
+    return
+  }
+  img.style.display = 'none'
+}
+
+/** 按工具名分发解析：searchWeb -> 搜索结果卡片；scrapeWebPage -> 网页卡片；高德 -> 地点/地址卡片；图片搜索 -> 缩略图；其余 -> 纯文本 */
 function buildToolBlock(step, tool, rawPayload) {
   const payload = decodeToolPayload(rawPayload)
   const lower = tool.toLowerCase()
@@ -442,8 +601,35 @@ function buildToolBlock(step, tool, rawPayload) {
       return { type: 'webpage', step, tool, ...page }
     }
   }
+  // 高德 MCP：周边搜索 / 地理编码结果用卡片展示，避免直接糊一大段 JSON
+  if (lower.includes('poisearch')) {
+    const pois = parseAmapPois(payload)
+    if (pois?.items) {
+      return { type: 'amap-poi', step, tool, items: pois.items }
+    }
+    if (pois?.empty) {
+      return { type: 'amap-empty', step, tool, label: '周边地点', info: pois.info, failed: pois.failed }
+    }
+  }
+  if (lower.includes('geocode')) {
+    const geos = parseAmapGeocodes(payload)
+    if (geos?.items) {
+      return { type: 'amap-geo', step, tool, items: geos.items }
+    }
+    if (geos?.empty) {
+      return { type: 'amap-empty', step, tool, label: '地址解析', info: geos.info, failed: geos.failed }
+    }
+  }
+  // 图片搜索 MCP：渲染缩略图网格，避免展示一长串图片 URL
+  if (lower.includes('searchimage')) {
+    const items = parseImageResults(payload)
+    if (items) {
+      return { type: 'image-results', step, tool, items }
+    }
+  }
   return { type: 'tool', step, tool, text: unescapeNewlines(payload) }
 }
+
 
 /**
  * 解析 searchWeb 结果：多个 JSON 对象以逗号连接（工具返回未包数组的 {...},{...}）
@@ -691,6 +877,64 @@ onBeforeUnmount(() => {
                           <span v-else>（未识别）</span>
                         </p>
                         <p class="webpage-excerpt">{{ block.excerpt }}</p>
+                      </div>
+
+                      <!-- 高德周边搜索：地点卡片（名称 / 距离 / 地址 / 类型） -->
+                      <div v-else-if="block.type === 'amap-poi'" class="tool-block">
+                        <div class="tool-title">Step {{ block.step }} · 📍 工具 {{ block.tool }} · 周边地点</div>
+                        <div v-for="(poi, pi) in block.items" :key="pi" class="poi-item">
+                          <div class="poi-name">
+                            {{ poi.name }}
+                            <span v-if="poi.distance" class="poi-distance">{{ poi.distance }}</span>
+                          </div>
+                          <div v-if="poi.address" class="poi-line">地址：{{ poi.address }}</div>
+                          <div v-if="poi.type" class="poi-line">类型：{{ poi.type }}</div>
+                        </div>
+                      </div>
+
+                      <!-- 高德地理编码：地址 / 坐标卡片 -->
+                      <div v-else-if="block.type === 'amap-geo'" class="tool-block">
+                        <div class="tool-title">Step {{ block.step }} · 📍 工具 {{ block.tool }} · 地址解析</div>
+                        <div v-for="(geo, gi) in block.items" :key="gi" class="poi-item">
+                          <div class="poi-name">{{ geo.address || '（未识别地址）' }}</div>
+                          <div v-if="geo.location" class="poi-line">坐标：{{ geo.location }}</div>
+                          <div v-if="geo.level" class="poi-line">匹配级别：{{ geo.level }}</div>
+                        </div>
+                      </div>
+
+                      <!-- 高德搜索无结果 / 失败：给出明确提示，而不是展示原始 JSON -->
+                      <div v-else-if="block.type === 'amap-empty'" class="tool-block">
+                        <div class="tool-title">Step {{ block.step }} · 📍 工具 {{ block.tool }} · {{ block.label }}</div>
+                        <div class="tool-empty">
+                          {{ block.failed
+                            ? `查询失败${block.info ? `：${block.info}` : ''}`
+                            : '未查询到结果。可以尝试更换关键词、调整坐标或扩大搜索半径。' }}
+                        </div>
+                      </div>
+
+                      <!-- 图片搜索：缩略图网格 -->
+                      <div v-else-if="block.type === 'image-results'" class="tool-block">
+                        <div class="tool-title">Step {{ block.step }} · 🖼️ 工具 {{ block.tool }} · 网络图片</div>
+                        <div class="image-grid">
+                          <a
+                            v-for="(img, ii) in block.items"
+                            :key="ii"
+                            class="image-card"
+                            :href="img.sourceUrl || img.imageUrl"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            :title="img.title || '查看原图'"
+                          >
+                            <img
+                              :src="img.thumbnailUrl"
+                              :alt="img.title"
+                              loading="lazy"
+                              referrerpolicy="no-referrer"
+                              @error="handleThumbError($event, img.imageUrl)"
+                            />
+                            <span v-if="img.title" class="image-title">{{ img.title }}</span>
+                          </a>
+                        </div>
                       </div>
 
                       <!-- 其他工具：纯文本展示 -->
@@ -1357,6 +1601,98 @@ a.search-title:hover {
   border-radius: 8px;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+/* 高德地图：周边地点 / 地址解析卡片 */
+.poi-item {
+  padding: 10px 12px;
+  border: 1px solid var(--input-border);
+  border-radius: 10px;
+}
+
+.poi-item + .poi-item {
+  margin-top: 10px;
+}
+
+.poi-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: #2b3240;
+  word-break: break-word;
+}
+
+.poi-distance {
+  flex-shrink: 0;
+  padding: 1px 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--page-accent);
+  background: var(--active-item-bg);
+  border-radius: 999px;
+}
+
+.poi-line {
+  margin-top: 4px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #4b5563;
+  word-break: break-word;
+}
+
+/* 工具查询无结果 / 失败提示 */
+.tool-empty {
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: #6b7280;
+  background: #f7f8fa;
+  border-radius: 8px;
+}
+
+/* 图片搜索结果：缩略图网格 */
+.image-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.image-card {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  text-decoration: none;
+  background: #fff;
+  border: 1px solid var(--input-border);
+  border-radius: 10px;
+  transition: box-shadow 0.2s ease, transform 0.2s ease;
+}
+
+.image-card:hover {
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.12);
+  transform: translateY(-1px);
+}
+
+.image-card img {
+  display: block;
+  width: 100%;
+  height: 110px;
+  object-fit: cover;
+  background: #f3f4f6;
+}
+
+.image-title {
+  display: -webkit-box;
+  padding: 6px 8px 8px;
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #4b5563;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
 }
 
 .msg-time {

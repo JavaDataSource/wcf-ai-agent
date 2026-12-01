@@ -5,3 +5,6 @@ spring:
     active: sse
 server:
   port: 8127
+# 图片搜索使用的 SearchAPI Key（与主项目网页搜索共用同一个 Key，可通过 SEARCH_API_KEY 环境变量注入）
+search-api:
+  api-key: ${SEARCH_API_KEY:}
